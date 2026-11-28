@@ -1,0 +1,4 @@
+M,K,N,custom_version,custom_median_ms,custom_min_ms,custom_max_ms,custom_gflops,cublas_compute,cublas_median_ms,cublas_min_ms,cublas_max_ms,cublas_gflops,custom_throughput_pct_of_cublas
+1024,1024,1024,colmap,1.9314,1.7413,2.1011,1111.90,32F_PEDANTIC,0.3856,0.3779,0.4760,5569.76,20.0
+2048,2048,2048,colmap,10.7828,10.7227,10.8166,1593.27,32F_PEDANTIC,2.8841,2.8348,2.9237,5956.83,26.7
+1024,1024,256,colmap,0.8353,0.8347,0.8360,642.75,32F_PEDANTIC,0.1238,0.1220,0.1249,4337.47,14.8
