@@ -1,0 +1,8 @@
+.vs/
+x64/
+build/
+*.exe
+*.obj
+*.pdb
+*.ncu-rep
+*.ncu-repz
