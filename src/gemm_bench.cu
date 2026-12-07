@@ -3,7 +3,6 @@
 
 #include <algorithm>
 #include <array>
-#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,23 +13,16 @@
 #pragma comment(lib, "cublas.lib")
 #endif
 
-struct Shape {
-    int m, k, n;
+struct Shape { int m, k, n; };
+
+enum Version {
+    Naive, Shared, Register, PadA, Colmap, Vec4, Async1, Async2, Wmma, Blas
 };
 
-enum class Version { Naive, Shared, Register, PadA, Colmap };
+enum RunMode { Check, Bench, Profile };
 
-struct VersionOption {
-    const char* name;
-    Version version;
-};
-
-constexpr VersionOption versions[] = {
-    {"naive", Version::Naive},
-    {"shared", Version::Shared},
-    {"reg_8x8", Version::Register},
-    {"pad_a", Version::PadA},
-    {"colmap", Version::Colmap},
+const char* const names[] = {
+    "naive", "shared", "reg_8x8", "pad_a", "colmap", "vec4", "async1", "async2", "wmma"
 };
 
 void check_cuda(cudaError_t status, const char* operation) {
@@ -42,215 +34,320 @@ void check_cuda(cudaError_t status, const char* operation) {
 
 void check_blas(cublasStatus_t status, const char* operation) {
     if (status != CUBLAS_STATUS_SUCCESS) {
-        std::fprintf(stderr, "%s: cuBLAS status %d\n",
-                     operation, static_cast<int>(status));
+        std::fprintf(stderr, "%s: cuBLAS status %d\n", operation, int(status));
         std::exit(EXIT_FAILURE);
     }
 }
 
 void launch_custom(Version version, Shape s, cudaStream_t stream,
-                   const float* a, const float* b, float* c) {
-    if (version == Version::Naive || version == Version::Shared) {
-        const dim3 block(TILE, TILE);
-        const dim3 grid((s.n + TILE - 1) / TILE, (s.m + TILE - 1) / TILE);
-        if (version == Version::Naive)
-            matmul_naive<<<grid, block, 0, stream>>>(a, b, c, s.m, s.k, s.n);
-        else
-            matmul_shared<<<grid, block, 0, stream>>>(a, b, c, s.m, s.k, s.n);
-    } else {
-        const dim3 block(COL_THREADS, SM / TM);
-        const dim3 grid((s.n + SN - 1) / SN, (s.m + SM - 1) / SM);
-        if (version == Version::Register)
-            matmul_register<false, false><<<grid, block, 0, stream>>>(a, b, c, s.m, s.k, s.n);
-        else if (version == Version::PadA)
-            matmul_register<true, false><<<grid, block, 0, stream>>>(a, b, c, s.m, s.k, s.n);
-        else
-            matmul_register<true, true><<<grid, block, 0, stream>>>(a, b, c, s.m, s.k, s.n);
+    const float* a, const float* b, float* c) {
+    using Kernel = void (*)(const float*, const float*, float*, int, int, int);
+
+    Kernel kernel = matmul_register<true, true>;
+    int tile_m = SM, tile_n = SN;
+    dim3 block(COL_THREADS, SM / TM);
+
+    const bool full = s.m % SM == 0 && s.k % SK == 0 && s.n % SN == 0;
+
+    switch (version) {
+    case Naive:
+    case Shared:
+        kernel = version == Naive ? matmul_naive : matmul_shared;
+        tile_m = tile_n = TILE;
+        block = dim3(TILE, TILE);
+        break;
+    case Register:
+        kernel = matmul_register<false, false>;
+        break;
+    case PadA:
+        kernel = matmul_register<true, false>;
+        break;
+    case Vec4:
+        if (full) kernel = matmul_register<true, true, true>;
+        break;
+    case Async1:
+        if (full) kernel = matmul_async<1>;
+        break;
+    case Async2:
+        if (full) kernel = matmul_async<2>;
+        break;
+    default:
+        break;
     }
-    check_cuda(cudaGetLastError(), "launch custom kernel");
+
+    const dim3 grid((s.n + tile_n - 1) / tile_n,
+        (s.m + tile_m - 1) / tile_m);
+
+    void* args[] = { &a, &b, &c, &s.m, &s.k, &s.n };
+    check_cuda(cudaLaunchKernel(reinterpret_cast<const void*>(kernel),
+        grid, block, args, 0, stream), "launch FP32");
 }
 
-void cublas_row_major(cublasHandle_t handle, Shape s, const float* a,
-                      const float* b, float* c) {
-    const float alpha = 1.0f, beta = 0.0f;
-    // The buffers are row-major. From cuBLAS's column-major view:
-    // C^T (n x m) = B^T (n x k) * A^T (k x m).
-    check_blas(cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                            s.n, s.m, s.k, &alpha,
-                            b, CUDA_R_32F, s.n,
-                            a, CUDA_R_32F, s.k,
-                            &beta, c, CUDA_R_32F, s.n,
-                            CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT),
-               "cublasGemmEx");
+void launch_custom(Version, Shape s, cudaStream_t stream,
+    const half* a, const half* b, float* c) {
+    const bool full = s.m % WMMA_BLOCK_M == 0 &&
+        s.k % WMMA_BLOCK_K == 0 &&
+        s.n % WMMA_BLOCK_N == 0;
+
+    const auto kernel = full
+        ? wmma_double_buffer_gemm<true> : wmma_double_buffer_gemm<false>;
+
+    const dim3 grid((s.n + WMMA_BLOCK_N - 1) / WMMA_BLOCK_N,
+        (s.m + WMMA_BLOCK_M - 1) / WMMA_BLOCK_M);
+
+    const size_t scratch = full ? 0 : WMMA_BLOCK_M * WMMA_BLOCK_N * sizeof(float);
+
+    void* args[] = { &a, &b, &c, &s.m, &s.k, &s.n };
+    check_cuda(cudaLaunchKernel(reinterpret_cast<const void*>(kernel),
+        grid, dim3(WMMA_THREADS), args, scratch, stream),
+        "launch WMMA");
 }
 
-float* allocate_floats(std::size_t count) {
-    float* ptr = nullptr;
-    check_cuda(cudaMalloc(&ptr, count * sizeof(float)), "cudaMalloc");
+float to_input(int x, float*) { return static_cast<float>(x); }
+half to_input(int x, half*) { return __float2half_rn(static_cast<float>(x)); }
+float to_float(float x) { return x; }
+float to_float(half x) { return __half2float(x); }
+cudaDataType_t input_type(const float*) { return CUDA_R_32F; }
+cudaDataType_t input_type(const half*) { return CUDA_R_16F; }
+
+template <class T>
+T* allocate(size_t count) {
+    T* ptr = nullptr;
+    check_cuda(cudaMalloc(&ptr, count * sizeof(T)), "cudaMalloc");
     return ptr;
 }
 
-void check_value(float actual, float expected, Shape s, std::size_t index,
-                 const char* implementation) {
-    if (actual != expected) {
-        std::fprintf(stderr,
-                     "%s FAIL M=%d K=%d N=%d at (%d,%d): got %g, expected %g\n",
-                     implementation, s.m, s.k, s.n,
-                     static_cast<int>(index / s.n), static_cast<int>(index % s.n),
-                     actual, expected);
-        std::exit(EXIT_FAILURE);
-    }
-}
+template <class Launch>
+double measure(Launch launch, cudaStream_t stream, cudaEvent_t start, cudaEvent_t stop) {
+    constexpr int repeats = 20;
 
-template <typename Launch>
-float measure_ms(Launch launch, cudaStream_t stream,
-                 cudaEvent_t start, cudaEvent_t stop) {
-    constexpr int iterations = 20;
     check_cuda(cudaEventRecord(start, stream), "record start");
-    for (int i = 0; i < iterations; ++i)
+    for (int i = 0; i < repeats; ++i)
         launch();
     check_cuda(cudaEventRecord(stop, stream), "record stop");
-    check_cuda(cudaEventSynchronize(stop), "finish timer");
-    float elapsed = 0.0f;
-    check_cuda(cudaEventElapsedTime(&elapsed, start, stop), "read elapsed time");
-    return elapsed / iterations;
+    check_cuda(cudaEventSynchronize(stop), "wait for stop");
+
+    float ms = 0.0f;
+    check_cuda(cudaEventElapsedTime(&ms, start, stop), "read timer");
+    return ms / repeats;
 }
 
-void run_case(VersionOption option, Shape s, bool benchmark,
-              cudaStream_t stream, cublasHandle_t handle) {
-    std::vector<float> a(static_cast<std::size_t>(s.m) * s.k);
-    std::vector<float> b(static_cast<std::size_t>(s.k) * s.n);
-    const std::size_t count_c = static_cast<std::size_t>(s.m) * s.n;
-    const std::size_t bytes_c = count_c * sizeof(float);
+template <class Input>
+void run_case(Version selected, Version reference, Shape s, RunMode mode,
+    cudaStream_t stream, cublasHandle_t handle) {
 
-    // Small integer inputs keep products and sums exact in FP32 for these sizes.
+    std::vector<Input> a(size_t(s.m) * s.k), b(size_t(s.k) * s.n);
+    const auto count = size_t(s.m) * s.n;
+    const auto bytes = count * sizeof(float);
+
+    // Small integer inputs are exactly representable in both FP16 and FP32.
     std::mt19937 rng(42);
     std::uniform_int_distribution<int> values(-8, 8);
-    for (float& value : a) value = static_cast<float>(values(rng));
-    for (float& value : b) value = static_cast<float>(values(rng));
+    for (auto& x : a) x = to_input(values(rng), static_cast<Input*>(nullptr));
+    for (auto& x : b) x = to_input(values(rng), static_cast<Input*>(nullptr));
 
-    float* d_a = allocate_floats(a.size());
-    float* d_b = allocate_floats(b.size());
-    float* d_custom = allocate_floats(count_c);
-    float* d_blas = allocate_floats(count_c);
-    check_cuda(cudaMemcpy(d_a, a.data(), a.size() * sizeof(float),
-                          cudaMemcpyHostToDevice), "copy A");
-    check_cuda(cudaMemcpy(d_b, b.data(), b.size() * sizeof(float),
-                          cudaMemcpyHostToDevice), "copy B");
+    Input* da = allocate<Input>(a.size());
+    Input* db = allocate<Input>(b.size());
+    float* dc = allocate<float>(count);
 
-    const auto launch_selected = [&]() {
-        launch_custom(option.version, s, stream, d_a, d_b, d_custom);
-    };
-    const auto launch_blas = [&]() {
-        cublas_row_major(handle, s, d_a, d_b, d_blas);
+    check_cuda(cudaMemcpy(da, a.data(), a.size() * sizeof(Input),
+        cudaMemcpyHostToDevice), "copy A");
+    check_cuda(cudaMemcpy(db, b.data(), b.size() * sizeof(Input),
+        cudaMemcpyHostToDevice), "copy B");
+
+    const auto launch = [&] {
+        launch_custom(selected, s, stream, da, db, dc);
     };
 
-    // Fill C with NaNs so a missing write fails comparison.
-    check_cuda(cudaMemsetAsync(d_custom, 0xff, bytes_c, stream), "initialize custom C");
-    check_cuda(cudaMemsetAsync(d_blas, 0xff, bytes_c, stream), "initialize cuBLAS C");
-    launch_selected();
-    launch_blas();
-    check_cuda(cudaStreamSynchronize(stream), "finish correctness check");
-
-    std::vector<float> custom(count_c), blas(count_c);
-    check_cuda(cudaMemcpy(custom.data(), d_custom, bytes_c, cudaMemcpyDeviceToHost),
-               "read custom C");
-    check_cuda(cudaMemcpy(blas.data(), d_blas, bytes_c, cudaMemcpyDeviceToHost),
-               "read cuBLAS C");
-
-    for (std::size_t idx = 0; idx < count_c; ++idx) {
-        if (!benchmark) {
-            const std::size_t row = idx / s.n;
-            const std::size_t col = idx % s.n;
-            float expected = 0.0f;
-            for (int k = 0; k < s.k; ++k)
-                expected += a[row * s.k + k] * b[static_cast<std::size_t>(k) * s.n + col];
-            check_value(custom[idx], expected, s, idx, option.name);
-            check_value(blas[idx], expected, s, idx, "cuBLAS vs CPU");
-        } else {
-            check_value(custom[idx], blas[idx], s, idx, option.name);
-        }
+    if (mode == Profile) {
+        launch();
+        check_cuda(cudaStreamSynchronize(stream), "finish profile");
     }
-    std::printf("PASS M=%d K=%d N=%d (%s)\n", s.m, s.k, s.n,
-                benchmark ? "custom vs cuBLAS" : "both vs CPU");
+    else {
+        float* dr = allocate<float>(count);
 
-    if (benchmark) {
-        cudaEvent_t start, stop;
-        check_cuda(cudaEventCreate(&start), "create start event");
-        check_cuda(cudaEventCreate(&stop), "create stop event");
+        const char* label = reference == Blas
+            ? (selected == Wmma ? "cuBLAS FP16->FP32" : "cuBLAS FP32")
+            : names[reference];
 
-        for (int i = 0; i < 10; ++i) {
-            launch_selected();
-            launch_blas();
-        }
-        check_cuda(cudaStreamSynchronize(stream), "finish warmup");
+        const auto launch_reference = [&] {
+            if (reference != Blas) {
+                launch_custom(reference, s, stream, da, db, dr);
+            }
+            else {
+                const float alpha = 1.0f, beta = 0.0f;
+                const auto type = input_type(da);
+                const auto compute = type == CUDA_R_16F
+                    ? CUBLAS_COMPUTE_32F : CUBLAS_COMPUTE_32F_PEDANTIC;
 
-        // Balance which implementation runs first across the six trials.
-        std::array<float, 6> custom_ms{}, blas_ms{};
-        for (std::size_t i = 0; i < custom_ms.size(); ++i) {
-            if (i % 2 == 0) {
-                custom_ms[i] = measure_ms(launch_selected, stream, start, stop);
-                blas_ms[i] = measure_ms(launch_blas, stream, start, stop);
-            } else {
-                blas_ms[i] = measure_ms(launch_blas, stream, start, stop);
-                custom_ms[i] = measure_ms(launch_selected, stream, start, stop);
+                // Row-major C = A * B becomes column-major C^T = B^T * A^T.
+                check_blas(cublasGemmEx(
+                    handle, CUBLAS_OP_N, CUBLAS_OP_N, s.n, s.m, s.k,
+                    &alpha, db, type, s.n, da, type, s.k,
+                    &beta, dr, CUDA_R_32F, s.n, compute, CUBLAS_GEMM_DEFAULT),
+                    "cublasGemmEx");
+            }
+        };
+
+        // Initialize C to NaNs to catch incomplete writes.
+        check_cuda(cudaMemsetAsync(dc, 0xff, bytes, stream), "initialize custom C");
+        check_cuda(cudaMemsetAsync(dr, 0xff, bytes, stream), "initialize reference C");
+
+        launch();
+        launch_reference();
+        check_cuda(cudaStreamSynchronize(stream), "finish check");
+
+        std::vector<float> actual(count), expected(count);
+        check_cuda(cudaMemcpy(actual.data(), dc, bytes,
+            cudaMemcpyDeviceToHost), "read custom C");
+        check_cuda(cudaMemcpy(expected.data(), dr, bytes,
+            cudaMemcpyDeviceToHost), "read reference C");
+
+        for (size_t i = 0; i < count; ++i) {
+            float ref = expected[i];
+
+            if (mode == Check) {
+                ref = 0.0f;
+                for (int k = 0; k < s.k; ++k) {
+                    ref += to_float(a[(i / s.n) * s.k + k])
+                        * to_float(b[size_t(k) * s.n + i % s.n]);
+                }
+            }
+
+            if (actual[i] != ref || expected[i] != ref) {
+                std::fprintf(stderr,
+                    "FAIL M=%d K=%d N=%d C[%zu,%zu]: got %g, ref %g, expected %g\n",
+                    s.m, s.k, s.n, i / s.n, i % s.n, actual[i], expected[i], ref);
+                std::exit(EXIT_FAILURE);
             }
         }
 
-        std::sort(custom_ms.begin(), custom_ms.end());
-        std::sort(blas_ms.begin(), blas_ms.end());
-        const double custom_median = (custom_ms[2] + custom_ms[3]) / 2.0;
-        const double blas_median = (blas_ms[2] + blas_ms[3]) / 2.0;
-        const double flops = 2.0 * s.m * s.k * s.n;
-        std::printf("  %-13s %.4f ms [%.4f, %.4f]  %.2f GFLOP/s\n",
-                    option.name, custom_median, custom_ms.front(), custom_ms.back(),
-                    flops / (custom_median * 1e6));
-        std::printf("  cuBLAS FP32   %.4f ms [%.4f, %.4f]  %.2f GFLOP/s\n",
-                    blas_median, blas_ms.front(), blas_ms.back(),
-                    flops / (blas_median * 1e6));
-        std::printf("  Custom throughput / cuBLAS throughput: %.1f%%\n\n",
-                    100.0 * blas_median / custom_median);
+        std::printf("PASS M=%d K=%d N=%d (%s vs %s)\n",
+            s.m, s.k, s.n, names[selected], mode == Check ? "CPU" : label);
 
-        check_cuda(cudaEventDestroy(start), "destroy start event");
-        check_cuda(cudaEventDestroy(stop), "destroy stop event");
+        if (mode == Bench) {
+            cudaEvent_t start, stop;
+            check_cuda(cudaEventCreate(&start), "create start");
+            check_cuda(cudaEventCreate(&stop), "create stop");
+
+            for (int i = 0; i < 10; ++i) {
+                launch();
+                launch_reference();
+            }
+            check_cuda(cudaStreamSynchronize(stream), "finish warmup");
+
+            std::array<double, 6> x{}, y{};
+
+            for (size_t i = 0; i < x.size(); ++i) {
+                if (i % 2 == 0) {
+                    x[i] = measure(launch, stream, start, stop);
+                    y[i] = measure(launch_reference, stream, start, stop);
+                }
+                else {
+                    y[i] = measure(launch_reference, stream, start, stop);
+                    x[i] = measure(launch, stream, start, stop);
+                }
+            }
+
+            std::sort(x.begin(), x.end());
+            std::sort(y.begin(), y.end());
+
+            const double x_ms = (x[2] + x[3]) / 2.0;
+            const double y_ms = (y[2] + y[3]) / 2.0;
+            const double work = 2.0 * s.m * s.n * s.k / 1e6;
+
+            std::printf("  %-16s %.4f ms [%.4f, %.4f] %.2f GFLOP/s\n",
+                names[selected], x_ms, x.front(), x.back(), work / x_ms);
+            std::printf("  %-16s %.4f ms [%.4f, %.4f] %.2f GFLOP/s\n",
+                label, y_ms, y.front(), y.back(), work / y_ms);
+            std::printf("  throughput ratio: %.3fx\n\n", y_ms / x_ms);
+
+            check_cuda(cudaEventDestroy(start), "destroy start");
+            check_cuda(cudaEventDestroy(stop), "destroy stop");
+        }
+
+        check_cuda(cudaFree(dr), "free reference C");
     }
 
-    check_cuda(cudaFree(d_a), "free A");
-    check_cuda(cudaFree(d_b), "free B");
-    check_cuda(cudaFree(d_custom), "free custom C");
-    check_cuda(cudaFree(d_blas), "free cuBLAS C");
+    check_cuda(cudaFree(dc), "free C");
+    check_cuda(cudaFree(db), "free B");
+    check_cuda(cudaFree(da), "free A");
 }
 
 int main(int argc, char** argv) {
-    VersionOption option = versions[4];
+    Version selected = Colmap;
+    Version reference = Blas;
+
     if (argc > 1) {
-        bool found = false;
-        for (const auto& entry : versions) {
-            if (std::strcmp(argv[1], entry.name) == 0) {
-                option = entry;
-                found = true;
-                break;
-            }
+        selected = Blas;
+
+        for (int i = Naive; i < Blas; ++i) {
+            if (std::strcmp(argv[1], names[i]) == 0)
+                selected = static_cast<Version>(i);
         }
-        if (argc != 2 || !found) {
-            std::fprintf(stderr, "Usage: %s [naive|shared|reg_8x8|pad_a|colmap]\n", argv[0]);
-            return EXIT_FAILURE;
+
+        if (std::strcmp(argv[1], "compare_vec4") == 0) {
+            selected = Vec4;
+            reference = Colmap;
+        }
+
+        if (std::strcmp(argv[1], "compare_async") == 0) {
+            selected = Async2;
+            reference = Async1;
         }
     }
-    std::printf("Selected kernel: %s\n", option.name);
+
+    const bool profile = argc == 3 && std::strcmp(argv[2], "--profile") == 0;
+
+    if (selected == Blas || (argc > 2 && (!profile || reference != Blas))) {
+        std::fprintf(stderr,
+            "Usage: %s [naive|shared|reg_8x8|pad_a|colmap|vec4|async1|async2|wmma] [--profile]\n"
+            "       %s compare_vec4|compare_async\n", argv[0], argv[0]);
+        return EXIT_FAILURE;
+    }
 
     cudaStream_t stream;
-    cublasHandle_t handle;
+    cublasHandle_t handle = nullptr;
+
     check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
-    check_blas(cublasCreate(&handle), "create cuBLAS handle");
-    check_blas(cublasSetStream(handle, stream), "set cuBLAS stream");
 
-    run_case(option, {67, 19, 71}, false, stream, handle);
-    run_case(option, {1024, 1024, 1024}, true, stream, handle);
-    run_case(option, {2048, 2048, 2048}, true, stream, handle);
-    run_case(option, {1024, 1024, 256}, true, stream, handle);
+    if (!profile) {
+        check_blas(cublasCreate(&handle), "create cuBLAS");
+        check_blas(cublasSetStream(handle, stream), "set cuBLAS stream");
+    }
 
-    check_blas(cublasDestroy(handle), "destroy cuBLAS handle");
+    const auto run = [&](Shape shape, RunMode mode) {
+        if (selected == Wmma)
+            run_case<half>(selected, reference, shape, mode, stream, handle);
+        else
+            run_case<float>(selected, reference, shape, mode, stream, handle);
+    };
+
+    if (profile) {
+        run({ 1024, 1024, 1024 }, Profile);
+    }
+    else {
+        run({ 67, 19, 71 }, Check);
+
+        if (selected >= Vec4 && selected <= Async2) {
+            run({ 64, 16, 64 }, Check);
+            run({ 64, 32, 64 }, Check);
+            run({ 128, 48, 128 }, Check);
+        }
+
+        if (selected == Wmma) {
+            run({ 64, 32, 64 }, Check);
+            run({ 128, 96, 128 }, Check);
+            run({ 65, 65, 73 }, Check);
+        }
+
+        run({ 1024, 1024, 1024 }, Bench);
+        run({ 2048, 2048, 2048 }, Bench);
+        run({ 1024, 1024, 256 }, Bench);
+
+        check_blas(cublasDestroy(handle), "destroy cuBLAS");
+    }
+
     check_cuda(cudaStreamDestroy(stream), "destroy stream");
     return EXIT_SUCCESS;
 }
